@@ -38,13 +38,22 @@ def main() -> None:
         }
         for architecture in architectures
     }
+    common_protocols = [
+        protocol
+        for protocol in ("independent", "validation")
+        if all(available[architecture][protocol] for architecture in architectures)
+    ]
+
+    def manifests_match(protocol: str) -> bool:
+        manifests = [
+            available[architecture][protocol].get("evaluation_manifest_sha256")
+            for architecture in architectures
+        ]
+        return all(manifest is not None for manifest in manifests) and len(set(manifests)) == 1
+
     common_protocol = next(
-        (
-            protocol
-            for protocol in ("independent", "validation")
-            if all(available[architecture][protocol] for architecture in architectures)
-        ),
-        None,
+        (protocol for protocol in common_protocols if manifests_match(protocol)),
+        common_protocols[0] if common_protocols else None,
     )
     selected = {
         architecture: (

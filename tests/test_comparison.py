@@ -43,6 +43,24 @@ class ComparisonTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
+    def write_independent_results(self):
+        for architecture, manifest in (
+            ("resnet50", "independent-a"),
+            ("resnet152", "independent-b"),
+        ):
+            result = {
+                "evaluation_set": "independent",
+                "evaluation_manifest_sha256": manifest,
+                "accuracy": 0.6,
+                "macro_f1": 0.5,
+                "weighted_f1": 0.55,
+                "per_class": {},
+            }
+            (self.results / f"metrics_{architecture}_independent.json").write_text(
+                json.dumps(result),
+                encoding="utf-8",
+            )
+
     def run_comparison(self):
         return subprocess.run(
             [
@@ -80,6 +98,19 @@ class ComparisonTests(unittest.TestCase):
 
         comparison = json.loads((self.output / "comparison.json").read_text())
         self.assertTrue(comparison["models_comparable_on_same_holdout"])
+        self.assertTrue((self.output / "model_comparison.png").is_file())
+
+    def test_comparison_falls_back_to_matching_validation_manifests(self):
+        self.write_independent_results()
+        self.write_model_results("same-manifest")
+        self.run_comparison()
+
+        comparison = json.loads((self.output / "comparison.json").read_text())
+        self.assertTrue(comparison["models_comparable_on_same_holdout"])
+        self.assertEqual(
+            {row["evaluation_set"] for row in comparison["reproductions"]},
+            {"validation"},
+        )
         self.assertTrue((self.output / "model_comparison.png").is_file())
 
 
