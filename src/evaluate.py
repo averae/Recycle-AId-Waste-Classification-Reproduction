@@ -1,0 +1,230 @@
+"""Evaluation metrics and held-out dataset evaluation utilities."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from sklearn.metrics import accuracy_score, confusion_matrix, precision_recall_fscore_support
+
+from src.dataset import (
+    CLASS_NAMES,
+    CLASS_TO_INDEX,
+    assert_independent_test,
+    class_distribution,
+    discover_images,
+    stratified_split,
+)
+from src.preprocessing import make_tf_dataset
+from src.utils import load_config, runtime_metadata, write_json
+from src.visualization import plot_confusion_matrix
+
+
+def calculate_metrics(
+    y_true: list[int] | np.ndarray,
+    y_pred: list[int] | np.ndarray,
+    class_names: tuple[str, ...] | list[str] = CLASS_NAMES,
+) -> dict[str, Any]:
+    """Calculate overall, per-class, macro, and weighted classification metrics."""
+    labels = list(range(len(class_names)))
+    per_precision, per_recall, per_f1, supports = precision_recall_fscore_support(
+        y_true,
+        y_pred,
+        labels=labels,
+        zero_division=0,
+    )
+    matrix = confusion_matrix(y_true, y_pred, labels=labels)
+    per_class = {}
+    for index, name in enumerate(class_names):
+        per_class[name] = {
+            "precision": float(per_precision[index]),
+            "recall": float(per_recall[index]),
+            "f1_score": float(per_f1[index]),
+            "support": int(supports[index]),
+            "accuracy": (
+                float(matrix[index, index] / matrix[index].sum())
+                if matrix[index].sum()
+                else 0.0
+            ),
+        }
+    _, _, macro_f1, _ = precision_recall_fscore_support(
+        y_true, y_pred, labels=labels, average="macro", zero_division=0
+    )
+    _, _, weighted_f1, _ = precision_recall_fscore_support(
+        y_true, y_pred, labels=labels, average="weighted", zero_division=0
+    )
+    return {
+        "accuracy": float(accuracy_score(y_true, y_pred)),
+        "macro_f1": float(macro_f1),
+        "weighted_f1": float(weighted_f1),
+        "per_class": per_class,
+        "confusion_matrix": matrix.tolist(),
+        "class_names": list(class_names),
+    }
+
+
+def save_metrics(metrics: dict[str, Any], json_path: str | Path, csv_path: str | Path) -> None:
+    write_json(json_path, metrics)
+    output = Path(csv_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", newline="", encoding="utf-8") as file:
+        fields = ("class", "precision", "recall", "f1_score", "support", "accuracy")
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        for class_name, values in metrics["per_class"].items():
+            writer.writerow({"class": class_name, **values})
+        writer.writerow(
+            {
+                "class": "overall",
+                "precision": "",
+                "recall": "",
+                "f1_score": metrics["macro_f1"],
+                "support": sum(v["support"] for v in metrics["per_class"].values()),
+                "accuracy": metrics["accuracy"],
+            }
+        )
+        writer.writerow(
+            {
+                "class": "weighted_average",
+                "precision": "",
+                "recall": "",
+                "f1_score": metrics["weighted_f1"],
+                "support": sum(v["support"] for v in metrics["per_class"].values()),
+                "accuracy": "",
+            }
+        )
+
+
+def evaluate_experiment(
+    model_path: str | Path,
+    dataset_dir: str | Path,
+    architecture: str,
+    config: dict[str, Any],
+    output_dir: str | Path,
+    evaluation_set: str = "validation",
+    seed: int | None = None,
+    require_100_per_class: bool = False,
+) -> dict[str, Any]:
+    """Evaluate an existing model on validation data or an external test directory."""
+    try:
+        import tensorflow as tf
+    except ImportError as error:
+        raise RuntimeError(
+            "TensorFlow is required to load a model. Install requirements.txt first."
+        ) from error
+    if evaluation_set not in {"validation", "independent"}:
+        raise ValueError("evaluation_set must be 'validation' or 'independent'.")
+    selected_seed = int(seed if seed is not None else config["training"]["seed"])
+    dataset_config = config["dataset"]
+    images_by_class = discover_images(dataset_dir)
+    if evaluation_set == "validation":
+        _, _, paths, labels = stratified_split(
+            images_by_class,
+            validation_fraction=float(dataset_config["validation_fraction"]),
+            seed=selected_seed,
+        )
+    else:
+        paths = []
+        labels = []
+        for class_name in CLASS_NAMES:
+            class_paths = images_by_class[class_name]
+            paths.extend(class_paths)
+            labels.extend([CLASS_TO_INDEX[class_name]] * len(class_paths))
+        training_dir = config["dataset"].get("directory")
+        training_images = discover_images(training_dir) if training_dir else {}
+        training_paths = [path for group in training_images.values() for path in group]
+        if training_paths:
+            _, _, validation_paths, _ = stratified_split(
+                training_images,
+                validation_fraction=float(dataset_config["validation_fraction"]),
+                seed=selected_seed,
+            )
+            assert_independent_test(training_paths, validation_paths, paths)
+        distribution = class_distribution(labels)
+        if require_100_per_class and any(distribution[name] != 100 for name in CLASS_NAMES):
+            raise ValueError(
+                "Independent test mode requires exactly 100 images per class; "
+                f"found {distribution}."
+            )
+
+    dataset = make_tf_dataset(
+        paths,
+        labels,
+        tuple(dataset_config["image_size"]),
+        int(config["training"]["batch_size"]),
+        architecture,
+    )
+    model = tf.keras.models.load_model(model_path, compile=False)
+    predictions: list[int] = []
+    actual: list[int] = []
+    for images, batch_labels in dataset:
+        probabilities = model(images, training=False)
+        predictions.extend(np.argmax(probabilities.numpy(), axis=1).tolist())
+        actual.extend(batch_labels.numpy().tolist())
+    metrics = calculate_metrics(actual, predictions)
+    metrics.update(
+        {
+            "architecture": architecture,
+            "evaluation_set": evaluation_set,
+            "dataset_dir": str(Path(dataset_dir).resolve()),
+            "model_path": str(Path(model_path).resolve()),
+            "seed": selected_seed,
+            "runtime": runtime_metadata(),
+            "test_class_distribution": class_distribution(actual),
+            "independent_test_images_per_class": 100
+            if evaluation_set == "independent"
+            and all(class_distribution(actual)[name] == 100 for name in CLASS_NAMES)
+            else None,
+        }
+    )
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    basename = f"metrics_{architecture}_{evaluation_set}"
+    save_metrics(metrics, output / f"{basename}.json", output / f"{basename}.csv")
+    plot_confusion_matrix(
+        np.asarray(metrics["confusion_matrix"]),
+        CLASS_NAMES,
+        output / f"confusion_{architecture}_{evaluation_set}.png",
+    )
+    return metrics
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default="config.yaml")
+    parser.add_argument("--architecture", choices=("resnet50", "resnet152"), required=True)
+    parser.add_argument("--model-path", required=True, help="Path to a saved .keras model.")
+    parser.add_argument("--dataset-dir", help="Validation or external test dataset directory.")
+    parser.add_argument(
+        "--evaluation-set",
+        choices=("validation", "independent"),
+        default="validation",
+    )
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--output-dir")
+    parser.add_argument(
+        "--require-100-per-class",
+        action="store_true",
+        help="Reject independent test datasets unless each class has exactly 100 images.",
+    )
+    args = parser.parse_args()
+    config = load_config(args.config)
+    dataset_dir = args.dataset_dir or config["dataset"]["directory"]
+    evaluate_experiment(
+        model_path=args.model_path,
+        dataset_dir=dataset_dir,
+        architecture=args.architecture,
+        config=config,
+        output_dir=args.output_dir or config["results"]["directory"],
+        evaluation_set=args.evaluation_set,
+        seed=args.seed,
+        require_100_per_class=args.require_100_per_class,
+    )
+    print(f"Evaluation complete. Results: {Path(args.output_dir or config['results']['directory']).resolve()}")
+
+
+if __name__ == "__main__":
+    main()
