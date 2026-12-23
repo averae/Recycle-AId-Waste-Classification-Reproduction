@@ -11,6 +11,7 @@ from src.dataset import CLASS_NAMES, discover_images, stratified_split
 from src.models import build_model
 from src.preprocessing import make_tf_dataset
 from src.utils import load_config, runtime_metadata, set_random_seeds, write_json
+from src.visualization import plot_training_curves
 
 
 def train_experiment(
@@ -110,6 +111,7 @@ def train_experiment(
         callbacks=callbacks,
     )
     model.save(output / "final_model.keras")
+    plot_training_curves(history.history, output / "training_curves.png")
 
     split_path = output / "split.csv"
     with split_path.open("w", newline="", encoding="utf-8") as file:

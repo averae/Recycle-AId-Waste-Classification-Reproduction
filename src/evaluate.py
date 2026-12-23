@@ -107,6 +107,8 @@ def evaluate_experiment(
     evaluation_set: str = "validation",
     seed: int | None = None,
     require_100_per_class: bool = False,
+    batch_size: int | None = None,
+    image_size: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Evaluate an existing model on validation data or an external test directory."""
     try:
@@ -150,11 +152,13 @@ def evaluate_experiment(
                 f"found {distribution}."
             )
 
+    selected_batch_size = int(batch_size or config["training"]["batch_size"])
+    selected_image_size = tuple(image_size or dataset_config["image_size"])
     dataset = make_tf_dataset(
         paths,
         labels,
-        tuple(dataset_config["image_size"]),
-        int(config["training"]["batch_size"]),
+        selected_image_size,
+        selected_batch_size,
         architecture,
     )
     model = tf.keras.models.load_model(model_path, compile=False)
@@ -204,6 +208,14 @@ def main() -> None:
         default="validation",
     )
     parser.add_argument("--seed", type=int)
+    parser.add_argument("--batch-size", type=int)
+    parser.add_argument(
+        "--image-size",
+        type=int,
+        nargs=2,
+        metavar=("HEIGHT", "WIDTH"),
+        help="Target image dimensions (defaults to the model's training configuration).",
+    )
     parser.add_argument("--output-dir")
     parser.add_argument(
         "--require-100-per-class",
@@ -213,6 +225,19 @@ def main() -> None:
     args = parser.parse_args()
     config = load_config(args.config)
     dataset_dir = args.dataset_dir or config["dataset"]["directory"]
+    training_record = Path(args.model_path).resolve().parent / "experiment.json"
+    if training_record.is_file():
+        import json
+
+        with training_record.open(encoding="utf-8") as file:
+            experiment = json.load(file)
+        config["training"]["batch_size"] = experiment.get(
+            "batch_size", config["training"]["batch_size"]
+        )
+        config["dataset"]["image_size"] = experiment.get(
+            "image_size_height_width", config["dataset"]["image_size"]
+        )
+        config["training"]["seed"] = experiment.get("seed", config["training"]["seed"])
     evaluate_experiment(
         model_path=args.model_path,
         dataset_dir=dataset_dir,
@@ -222,6 +247,8 @@ def main() -> None:
         evaluation_set=args.evaluation_set,
         seed=args.seed,
         require_100_per_class=args.require_100_per_class,
+        batch_size=args.batch_size,
+        image_size=tuple(args.image_size) if args.image_size else None,
     )
     print(f"Evaluation complete. Results: {Path(args.output_dir or config['results']['directory']).resolve()}")
 

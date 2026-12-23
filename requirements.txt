@@ -1,0 +1,7 @@
+tensorflow==2.16.2
+numpy==1.26.4
+Pillow==13.0.0
+scikit-learn==1.5.2
+PyYAML==6.0.2
+matplotlib==3.9.2
+seaborn==0.13.2

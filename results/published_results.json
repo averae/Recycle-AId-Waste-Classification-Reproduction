@@ -1,0 +1,15 @@
+{
+  "citation": "M. Melendez-Villadiego et al., “Recycle AId: Training an Artificial Intelligence Model Based on Computer Vision for Solid Waste Classification,” IEEE Access, vol. 14, 2026, doi:10.1109/ACCESS.2026.3662988.",
+  "source": "IEEE Xplore indexed abstract (DOI landing record)",
+  "status": "Published figures transcribed; full architecture-specific table not independently verified from accessible full text.",
+  "reported_precision_percent": {
+    "metal": 87.1,
+    "paper": 70.2,
+    "plastic": 76.3,
+    "cardboard": 70.2
+  },
+  "architecture_attribution": null,
+  "overall_accuracy_percent": null,
+  "resnet152_metrics": null,
+  "notes": "The indexed abstract reports these class precisions but does not identify their architecture in the displayed result excerpt. Values are intentionally not assigned to ResNet-50 or ResNet-152. Null indicates not verified, not zero."
+}
