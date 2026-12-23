@@ -219,5 +219,21 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
+# Downloaded datasets and generated experiment artifacts
+data/*/
+!data/README.md
+results/resnet50/
+results/resnet152/
+results/smoke_*/
+results/metrics_*.json
+results/metrics_*.csv
+results/confusion_*.png
+results/training_curves.png
+results/model_comparison.png
+results/comparison.json
+results/comparison.csv
+*.keras
+*.weights.h5
+
 # Streamlit
 .streamlit/secrets.toml

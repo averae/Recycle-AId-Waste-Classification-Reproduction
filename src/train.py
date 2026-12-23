@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import random
 from pathlib import Path
 from typing import Any
 
-from src.dataset import CLASS_NAMES, discover_images, stratified_split
+from src.dataset import CLASS_NAMES, discover_images, stratified_split, validate_dataset
 from src.models import build_model
 from src.preprocessing import make_tf_dataset
 from src.utils import load_config, runtime_metadata, set_random_seeds, write_json
@@ -25,8 +26,13 @@ def train_experiment(
     epochs: int | None = None,
     image_size: tuple[int, int] | None = None,
     seed: int | None = None,
+    max_samples_per_class: int | None = None,
 ):
     """Train one model and save its best checkpoint, full model, history, and split."""
+    if not Path(dataset_dir).expanduser().is_dir():
+        raise FileNotFoundError(
+            f"Dataset directory does not exist: {dataset_dir}. See data/README.md for setup."
+        )
     try:
         import tensorflow as tf
     except ImportError as error:
@@ -54,7 +60,28 @@ def train_experiment(
         raise ValueError("batch_size must be positive.")
 
     set_random_seeds(selected_seed)
+    dataset_report = validate_dataset(
+        dataset_dir,
+        verify_images=bool(dataset_config.get("verify_images", True)),
+    )
+    corrupt_images = {Path(path).resolve() for path in dataset_report["corrupt_images"]}
     images_by_class = discover_images(dataset_dir)
+    images_by_class = {
+        class_name: [path for path in paths if path.resolve() not in corrupt_images]
+        for class_name, paths in images_by_class.items()
+    }
+    if max_samples_per_class is not None:
+        if max_samples_per_class < 2:
+            raise ValueError("max_samples_per_class must be at least two.")
+        sampler = random.Random(selected_seed)
+        images_by_class = {
+            class_name: sorted(
+                sampler.sample(paths, max_samples_per_class)
+                if len(paths) > max_samples_per_class
+                else paths
+            )
+            for class_name, paths in images_by_class.items()
+        }
     train_paths, train_labels, validation_paths, validation_labels = stratified_split(
         images_by_class,
         validation_fraction=float(dataset_config["validation_fraction"]),
@@ -127,6 +154,7 @@ def train_experiment(
     experiment = {
         "architecture": architecture,
         "dataset_dir": str(Path(dataset_dir).resolve()),
+        "corrupt_images_excluded": len(corrupt_images),
         "class_names": list(CLASS_NAMES),
         "batch_size": selected_batch_size,
         "learning_rate": selected_learning_rate,
@@ -148,6 +176,7 @@ def train_experiment(
         "split_csv": str(split_path),
         "training_rows": len(train_paths),
         "validation_rows": len(validation_paths),
+        "max_samples_per_class": max_samples_per_class,
         "final_epoch_metrics": {
             key: values[-1] for key, values in history.history.items() if values
         },
@@ -176,6 +205,11 @@ def _arguments(default_architecture: str | None = None) -> argparse.Namespace:
         help="Target image dimensions (default: 768 1024).",
     )
     parser.add_argument("--seed", type=int)
+    parser.add_argument(
+        "--max-samples-per-class",
+        type=int,
+        help="Optional deterministic subset for smoke tests; do not use for paper runs.",
+    )
     parser.add_argument("--output-dir")
     args = parser.parse_args()
     if args.architecture is None:
@@ -188,17 +222,21 @@ def main(default_architecture: str | None = None) -> None:
     config = load_config(args.config)
     dataset_dir = args.dataset_dir or config["dataset"]["directory"]
     output_dir = args.output_dir or str(Path(config["results"]["directory"]) / args.architecture)
-    train_experiment(
-        dataset_dir=dataset_dir,
-        architecture=args.architecture,
-        config=config,
-        output_dir=output_dir,
-        batch_size=args.batch_size,
-        learning_rate=args.learning_rate,
-        epochs=args.epochs,
-        image_size=tuple(args.image_size) if args.image_size else None,
-        seed=args.seed,
-    )
+    try:
+        train_experiment(
+            dataset_dir=dataset_dir,
+            architecture=args.architecture,
+            config=config,
+            output_dir=output_dir,
+            batch_size=args.batch_size,
+            learning_rate=args.learning_rate,
+            epochs=args.epochs,
+            image_size=tuple(args.image_size) if args.image_size else None,
+            seed=args.seed,
+            max_samples_per_class=args.max_samples_per_class,
+        )
+    except FileNotFoundError as error:
+        raise SystemExit(f"Error: {error}") from error
     print(f"Training finished. Outputs: {Path(output_dir).resolve()}")
 
 

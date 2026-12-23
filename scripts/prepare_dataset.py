@@ -22,7 +22,13 @@ def main() -> None:
     args = parser.parse_args()
     config = load_config(args.config)
     dataset_dir = args.dataset_dir or config["dataset"]["directory"]
-    report = validate_dataset(dataset_dir, verify_images=not args.skip_image_verification)
+    try:
+        report = validate_dataset(
+            dataset_dir,
+            verify_images=not args.skip_image_verification,
+        )
+    except (FileNotFoundError, ValueError) as error:
+        parser.error(str(error))
     report["exact_duplicate_groups"] = duplicate_groups(discover_images(dataset_dir))
     write_json(args.output, report)
     print(json.dumps(report, indent=2))

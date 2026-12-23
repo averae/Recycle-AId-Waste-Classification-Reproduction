@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from src.dataset import (
     class_distribution,
     discover_images,
     stratified_split,
+    validate_dataset,
 )
 from src.preprocessing import make_tf_dataset
 from src.utils import load_config, runtime_metadata, write_json
@@ -111,6 +113,10 @@ def evaluate_experiment(
     image_size: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Evaluate an existing model on validation data or an external test directory."""
+    if not Path(dataset_dir).expanduser().is_dir():
+        raise FileNotFoundError(
+            f"Dataset directory does not exist: {dataset_dir}. See data/README.md for setup."
+        )
     try:
         import tensorflow as tf
     except ImportError as error:
@@ -121,13 +127,37 @@ def evaluate_experiment(
         raise ValueError("evaluation_set must be 'validation' or 'independent'.")
     selected_seed = int(seed if seed is not None else config["training"]["seed"])
     dataset_config = config["dataset"]
+    dataset_report = validate_dataset(
+        dataset_dir,
+        verify_images=bool(dataset_config.get("verify_images", True)),
+    )
+    corrupt_images = {Path(path).resolve() for path in dataset_report["corrupt_images"]}
     images_by_class = discover_images(dataset_dir)
+    images_by_class = {
+        class_name: [path for path in paths if path.resolve() not in corrupt_images]
+        for class_name, paths in images_by_class.items()
+    }
+    saved_split = Path(model_path).resolve().parent / "split.csv"
+    train_paths: list[Path] = []
+    validation_paths: list[Path] = []
+    validation_labels: list[int] = []
+    if saved_split.is_file():
+        with saved_split.open(newline="", encoding="utf-8") as file:
+            for row in csv.DictReader(file):
+                if row["split"] == "train":
+                    train_paths.append(Path(row["path"]))
+                elif row["split"] == "validation":
+                    validation_paths.append(Path(row["path"]))
+                    validation_labels.append(int(row["label"]))
     if evaluation_set == "validation":
-        _, _, paths, labels = stratified_split(
-            images_by_class,
-            validation_fraction=float(dataset_config["validation_fraction"]),
-            seed=selected_seed,
-        )
+        if validation_paths:
+            paths, labels = validation_paths, validation_labels
+        else:
+            _, _, paths, labels = stratified_split(
+                images_by_class,
+                validation_fraction=float(dataset_config["validation_fraction"]),
+                seed=selected_seed,
+            )
     else:
         paths = []
         labels = []
@@ -135,16 +165,19 @@ def evaluate_experiment(
             class_paths = images_by_class[class_name]
             paths.extend(class_paths)
             labels.extend([CLASS_TO_INDEX[class_name]] * len(class_paths))
+    if evaluation_set == "independent":
         training_dir = config["dataset"].get("directory")
         training_images = discover_images(training_dir) if training_dir else {}
-        training_paths = [path for group in training_images.values() for path in group]
-        if training_paths:
+        if not train_paths and training_images:
+            train_paths = [path for group in training_images.values() for path in group]
+        if not validation_paths and training_images:
             _, _, validation_paths, _ = stratified_split(
                 training_images,
                 validation_fraction=float(dataset_config["validation_fraction"]),
                 seed=selected_seed,
             )
-            assert_independent_test(training_paths, validation_paths, paths)
+        if train_paths:
+            assert_independent_test(train_paths, validation_paths, paths)
         distribution = class_distribution(labels)
         if require_100_per_class and any(distribution[name] != 100 for name in CLASS_NAMES):
             raise ValueError(
@@ -154,6 +187,12 @@ def evaluate_experiment(
 
     selected_batch_size = int(batch_size or config["training"]["batch_size"])
     selected_image_size = tuple(image_size or dataset_config["image_size"])
+    model = tf.keras.models.load_model(model_path, compile=False)
+    if tuple(model.input_shape[1:3]) != selected_image_size:
+        raise ValueError(
+            f"Model expects image size {tuple(model.input_shape[1:3])}, "
+            f"but evaluation requested {selected_image_size}."
+        )
     dataset = make_tf_dataset(
         paths,
         labels,
@@ -161,7 +200,6 @@ def evaluate_experiment(
         selected_batch_size,
         architecture,
     )
-    model = tf.keras.models.load_model(model_path, compile=False)
     predictions: list[int] = []
     actual: list[int] = []
     for images, batch_labels in dataset:
@@ -178,6 +216,12 @@ def evaluate_experiment(
             "seed": selected_seed,
             "runtime": runtime_metadata(),
             "test_class_distribution": class_distribution(actual),
+            "evaluated_examples": len(actual),
+            "evaluation_manifest_sha256": hashlib.sha256(
+                "\n".join(
+                    f"{Path(path).resolve()}\t{label}" for path, label in zip(paths, labels)
+                ).encode("utf-8")
+            ).hexdigest(),
             "independent_test_images_per_class": 100
             if evaluation_set == "independent"
             and all(class_distribution(actual)[name] == 100 for name in CLASS_NAMES)
@@ -224,13 +268,15 @@ def main() -> None:
     )
     args = parser.parse_args()
     config = load_config(args.config)
-    dataset_dir = args.dataset_dir or config["dataset"]["directory"]
     training_record = Path(args.model_path).resolve().parent / "experiment.json"
     if training_record.is_file():
         import json
 
         with training_record.open(encoding="utf-8") as file:
             experiment = json.load(file)
+        config["dataset"]["directory"] = experiment.get(
+            "dataset_dir", config["dataset"]["directory"]
+        )
         config["training"]["batch_size"] = experiment.get(
             "batch_size", config["training"]["batch_size"]
         )
@@ -238,18 +284,22 @@ def main() -> None:
             "image_size_height_width", config["dataset"]["image_size"]
         )
         config["training"]["seed"] = experiment.get("seed", config["training"]["seed"])
-    evaluate_experiment(
-        model_path=args.model_path,
-        dataset_dir=dataset_dir,
-        architecture=args.architecture,
-        config=config,
-        output_dir=args.output_dir or config["results"]["directory"],
-        evaluation_set=args.evaluation_set,
-        seed=args.seed,
-        require_100_per_class=args.require_100_per_class,
-        batch_size=args.batch_size,
-        image_size=tuple(args.image_size) if args.image_size else None,
-    )
+    dataset_dir = args.dataset_dir or config["dataset"]["directory"]
+    try:
+        evaluate_experiment(
+            model_path=args.model_path,
+            dataset_dir=dataset_dir,
+            architecture=args.architecture,
+            config=config,
+            output_dir=args.output_dir or config["results"]["directory"],
+            evaluation_set=args.evaluation_set,
+            seed=args.seed,
+            require_100_per_class=args.require_100_per_class,
+            batch_size=args.batch_size,
+            image_size=tuple(args.image_size) if args.image_size else None,
+        )
+    except FileNotFoundError as error:
+        raise SystemExit(f"Error: {error}") from error
     print(f"Evaluation complete. Results: {Path(args.output_dir or config['results']['directory']).resolve()}")
 
 
