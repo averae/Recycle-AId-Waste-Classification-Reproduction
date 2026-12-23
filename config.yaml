@@ -1,0 +1,36 @@
+project:
+  name: "Recycle AId independent reproduction"
+  paper_doi: "10.1109/ACCESS.2026.3662988"
+  seed: 42
+
+dataset:
+  directory: "data/trashnet"
+  independent_test_directory: "data/independent_test"
+  classes:
+    - cardboard
+    - metal
+    - paper
+    - plastic
+  image_size: [768, 1024]
+  validation_fraction: 0.2
+  independent_test_images_per_class: 100
+  verify_images: true
+
+model:
+  weights: "imagenet"
+  num_classes: 4
+  hidden_units: 512
+  freeze_backbone: false
+  fine_tune_at: null
+  resnet152_implementation: "tf.keras.applications.ResNet152 (v1)"
+
+training:
+  batch_size: 32
+  learning_rate: 0.001
+  epochs: 50
+  seed: 42
+  loss: "sparse_categorical_crossentropy"
+  optimizer: "Adam"
+
+results:
+  directory: "results"
